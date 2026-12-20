@@ -8,6 +8,12 @@ module CardanoC.SF (runCC, job, collect, allPublishedEndpoints, trackTxService) 
 import Cardano.Api
 import CardanoC.Defs
 import CardanoC.Sync
+import CardanoC.AuthApi
+import Transient.TLS (initTLS)
+import Transient.TLS.CIP30 (newChallenges)
+import Transient.TLS.Auth (authenticate, requireScope, Auth)
+import qualified Transient.TLS.Auth as A
+import System.Directory (doesFileExist)
 import Transient.Base
 import Transient.Move
 import Transient.Move.Job
@@ -39,20 +45,26 @@ import Data.IORef
 -- | Run the cardano-cloud computation.
 -- Connect to the local node
 -- restart the active jobs
--- init the REST endpoint for starting the user interaction 
+-- init the REST endpoint for starting the user interaction
 --
 -- A typical invocation of the program:
 --
 -- > program --start localhost:8080 --cardanoparams   /ipc/node.socket  preview ./cardano-cloud/tests/payment.skey
 --
--- invoke http://node:port to enter the web app
+-- invoke http://node:port to enter the web app. With the files @cert.pem@ and @key.pem@ in the current folder it serves https.
 runCC :: Cloud () -> IO ()
 runCC  cl=  void $ keep $ initNode $ inputNodes <|>  do
+  onAll $ liftIO $ do
+    tls <- (&&) <$> doesFileExist "cert.pem" <*> doesFileExist "key.pem"
+    if tls then initTLS else putStrLn "WARNING: no cert.pem and key.pem in this folder: API keys and sessions travel in plain text (only for localhost)"
   runJobs
   ttr "HERE"
   connectCardanoNode
   ttr "AFTER COONECT"
-  userInit  <|> return()
+  auth <- onAll $ liftIO openAuthDefault
+  challenges <- onAll $ liftIO newChallenges
+  domain <- onAll $ (\n -> nodeHost n ++ ":" ++ show (nodePort n)) <$> getMyNode
+  userInit auth <|> authService auth <|> walletService auth challenges domain ["wallet"] <|> return()
   ttr "AFTER USERINIT"
   cl
   where
@@ -134,24 +146,24 @@ runCC  cl=  void $ keep $ initNode $ inputNodes <|>  do
     return (socketPath :: String, networkId, skeyPath :: String)
 
 
+
+
   -- | the account address is initiated and a endpoint to receive all the endpoint available
-  userInit :: Cloud ()
-  userInit = do
+  userInit :: Auth -> Cloud ()
+  userInit auth = do
     ttr "USERINIT"
     minput "init" ("init" :: String):: Cloud()
     ttr "AFTER INIT"
-    session <- local $ do
-            mc <-getCookie "state"
-            ttr ("COOKIEE",mc)
-            if isJust mc
-              then return $ fromJust mc
-              else do
-                s <- genSessionId
-                setCookie "state" $ BSS.fromStrict s <> "; Path=/"
-                return s
-    onAll $ setSession session
+    -- sessionLogic  -- now minput does it in setSession
     ttr "AFTER SESSION"
     POSTData useraddr' <- minput "addrs" ("Please connect your wallet" :: String)
+    -- only the wallet that has logged in (see 'walletService') can register its own stake keys
+    proven <- onAll $ (Just <$> (authenticate auth <* requireScope "wallet")) <|> return Nothing
+    let mine :: Creed -> Bool
+        mine c = Just ("stake:" ++ drop 2 (BS.unpack (toHexFromStakeCredential (coerce c)))) == fmap A.owner proven
+    when (isNothing proven || not (all mine (listStakeAddresses useraddr')) || null (listStakeAddresses useraddr')) $ do
+      moutput ("Please sign in with your wallet first (walletLogin) and register only your own stake address" :: String)
+      empty
     useraddr <- if null $ listPayAddresses useraddr'
       then
         if isNothing (changeAddress useraddr')
@@ -163,7 +175,8 @@ runCC  cl=  void $ keep $ initNode $ inputNodes <|>  do
       else return useraddr'
 
     let userEnv= UserEnv{userAddress= useraddr}
-    onAllNodes $ setState userEnv
+    onAllDeep $ setState userEnv
+
 
 
 
@@ -184,35 +197,44 @@ runCC  cl=  void $ keep $ initNode $ inputNodes <|>  do
       -- ttr ("PUTO WATCHLIST", wl)
 
 
-    onAllNodes $ do
-      c <- liftIO $ BSS.pack <$> replicateM 5 (randomRIO ('a', 'z'))
-      setCookie "session" c
-      -- setSession $ BSS.toStrict c
     onAll $ loggedmsg $ "Wallet registered with " ++ show (length $ listPayAddresses useraddr) ++ " payment addresses"
     -- send all available endpoints to the users at any moment
     --  note that <|> return () continues the execution for the initialization thread
 
     allPublishedEndpoints
     -- minput "next" ("next" ::String) :: Cloud ()
-    
+
     empty
 
+  -- | session cookie handling
+-- sessionLogic:: Cloud ()
+-- sessionLogic = do
+--     session <- local $ do
+--       mc <- getCookie "state"
+--       liftIO $ print ("COOKIE", mc)
+--       if isJust mc
+--         then return $ fromJust mc
+--         else do
+--           s <- genSessionId
+--           setCookie "state" $ BSS.fromStrict s <> "; Path=/"
+--           return s
+--     onAll $ setSession session
 
 
   -- | send all the endpoints for a user. This may vary according with the user state and what other users publish
 allp= do
-    publish "General" $ minput "allendpts" ("All endpoints for you" :: String) :: Cloud()
+    publish True "General" $ minput "allendpts" ("All endpoints for you" :: String) :: Cloud()
     allPublishedEndpoints
     empty
 
-allPublishedEndpoints = local $ do
-  UserEnv{userAddress= UserAddress{listStakeAddresses=addr:_}} <- getState
+allPublishedEndpoints =  do
+  UserEnv{userAddress= UserAddress{listStakeAddresses=addr:_}} <- onAll tryState
   ttr addr
-  output ( str "General")
+  moutput ( str "General")
   published "General"
-  output (str "For you")
+  moutput (str "For you")
   published (show addr)
-  output (str "Pending")
+  moutput (str "Pending")
   published ("Pending" <> show addr)
   where
   str s= s :: String
@@ -237,7 +259,7 @@ syncProcess = do
 
 connectSync= do
     abduce
-    env <-  getState <|> error "no connection env"
+    env <-  tryState <|> error "no connection env"
     ttr "connected"
 
     liftIO $ do
@@ -295,7 +317,7 @@ syncDB= do
 
 mempoolSpitter :: TransIO (SlotNo,TxInMode)
 mempoolSpitter= do
-    MPool x <- getMailbox  
+    MPool x <- getMailbox
     return x
 
 mempoolHyphen=do
@@ -303,7 +325,7 @@ mempoolHyphen=do
   mempoolSpitter
   liftIO $ putChar '-'
 
--- | Detecta las transacciones propias en el mempool 
+-- | Detecta las transacciones propias en el mempool
 processMempoolStreamTracker = do
   abduce
   ev <- getEVarFromMailbox
@@ -336,7 +358,7 @@ trackTxService :: Cloud ()
 trackTxService = do
   minput "track" ("track" :: String) :: Cloud ()
   POSTData (txIdHex :: String) <- minput "txId" ("TxId to track" :: String)
-  
+
   when (not (lazy $ readIORef initiatedTrackMempool)) $ onAll $ do fork processMempoolStreamTracker
   let txId = case (deserialiseFromRawBytesHex (BS.pack txIdHex) :: Either RawBytesHexError TxId) of
                Left err -> error $ "invalid txId: " ++ show err
@@ -357,7 +379,7 @@ initSync :: SyncState
 initSync =
   let slotNum = 102038216
       hashHex = "7f6a694d86692a1e972e219afd0fdd9240acf9075a8519326a932db2046bb452"
-  -- let slotNum = 94009695  
+  -- let slotNum = 94009695
   --     hashHex = "6d765545a02fae2350afc649d1eeef2e7760f2ac7393b0045a411094ec10ef19"
       -- Convertimos el texto a bytes y luego a HeaderHash
       rawHash = BS.pack hashHex
@@ -370,7 +392,7 @@ initSync =
 
 -- | Insert the utxos of a new wallet in the cache
 getInitialWalletUtxos userEnv = do
-  env <- getState <|>  do liftIO $ print "getInitialWalletUtxos: no wallet set" ; empty
+  env <- tryState <|>  do liftIO $ print "getInitialWalletUtxos: no wallet set" ; empty
   let addresses  = listPayAddresses $ userAddress env
       ownerCreed = head $ listStakeAddresses $ userAddress env
   ttr ("ownerCreed",ownerCreed)
@@ -412,6 +434,7 @@ getInitialWalletUtxos userEnv = do
 
 
 
+
     -- where
     -- -- | Obtiene solo los MiUTxO que deben ser insertados (los que no existen en el caché)
     -- getUtxosToInsert :: SlotNo -> UTxO ConwayEra -> [MiUTxO] -> Creed -> [MiUTxO]
@@ -421,19 +444,19 @@ getInitialWalletUtxos userEnv = do
     --       cacheIds = Set.fromList [ utxoId u | u <- utxosCache ]
 
     --       -- 2. Filtramos los que vienen del nodo que NO están en esos IDs
-    --       nuevosDelNodo = filter (\(utxoId, _) -> not (Set.member utxoId cacheIds)) 
+    --       nuevosDelNodo = filter (\(utxoId, _) -> not (Set.member utxoId cacheIds))
     --                              (Map.toList (unUTxO utxosNode))
 
     --       -- 3. Convertimos solo esos nuevos al formato MiUTxO
-    --       toMiUtxo (utxoId, TxOut addrInEra txOutVal _ _) =  
+    --       toMiUtxo (utxoId, TxOut addrInEra txOutVal _ _) =
     --           let addrAny = case addrInEra of
     --                   AddressInEra _ a -> toAddressAny a
-    --           in MiUTxO 
+    --           in MiUTxO
     --               { utxoId  = utxoId
     --               , addr    = addrAny
     --               , value   = txOutValueToValue txOutVal -- Esta función es la "llave maestra"
-    --               , slotNo  = slotConsulta 
-    --               , spent   = Nothing  
+    --               , slotNo  = slotConsulta
+    --               , spent   = Nothing
     --               , owner   = ownerCreed
     --               }
 
@@ -445,7 +468,7 @@ getInitialWalletUtxos userEnv = do
 -- getUTxOsFromWalletAddressesIO env addresses = liftIO $ do
 --   let conn = envConn env
 --       -- Forma correcta en cardano-api moderna para AddressInEra -> AddressAny
---       toAddrAny (AddressInEra _ addr) = toAddressAny addr 
+--       toAddrAny (AddressInEra _ addr) = toAddressAny addr
 
 --       addressSet = Set.fromList $ map toAddrAny addresses
 
@@ -455,7 +478,7 @@ getInitialWalletUtxos userEnv = do
 --       -- query = QueryInEra $ QueryInShelleyBasedEra ShelleyBasedEraConway (QueryUTxO utxoFilter)
 --       utxoQuery = QueryUTxO (QueryUTxOByAddress addressSet)
 --       pointQuery = QueryChainPoint
---       combinedQuery = QueryInEra $ QueryInShelleyBasedEra ShelleyBasedEraConway $ 
+--       combinedQuery = QueryInEra $ QueryInShelleyBasedEra ShelleyBasedEraConway $
 --                         (,) <$> utxoQuery <*> pointQuery
 
 --   -- currentPoint@(ChainPoint slotNo _) <- chainTipToChainPoint <$> getLocalChainTip (envConn env)
@@ -473,9 +496,9 @@ getInitialWalletUtxos userEnv = do
 --   -- isPointValid :: AppEnv -> ChainPoint -> IO Bool
 --   isPointValid conn point = do
 
---     -- Intentamos hacer una consulta mínima (como pedir el Slot actual) 
+--     -- Intentamos hacer una consulta mínima (como pedir el Slot actual)
 --     -- apuntando específicamente a ese ChainPoint.
---     -- Si el punto ha sufrido un rollback, 'queryNodeLocalState' fallará 
+--     -- Si el punto ha sufrido un rollback, 'queryNodeLocalState' fallará
 --     -- antes de ejecutar la query interna.
 --     result <- runExceptT $ queryNodeLocalState conn point QueryChainPoint
 
@@ -498,5 +521,4 @@ collect =Transient.Move.Job.collectc
 -- teleport
 
 -- sync
-
 

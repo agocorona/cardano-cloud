@@ -2,7 +2,7 @@
 window.initialRequestMessage = {
   msg: "Init the program",
   req: {
-    requrl: "http://localhost:8080/init/S0/u"
+    requrl: "http://localhost:8080/start"
   }
 };
 
@@ -10,6 +10,8 @@ window.initialRequestMessage = {
 window.specialVarHandlers = {
   "/addrs/S0": async (_vars, item) => await connectWalletAndGetAddresses(),
   "/signIt/S0": async (vars, item) => await signTransaction(vars, item),
+  "/walletLogin/S0": async (_vars, item) => await walletLoginAddress(),
+  "/signLogin/S0": async (vars, item) => await signLogin(vars, item),
   "/saludo/S0": async (vars, item) => await saludo(vars, item)
 };
 
@@ -113,6 +115,25 @@ async function signTransaction(_vars, item) {
   return [
     { name: "body", type: "text", value: witnessSetCbor }
   ];
+}
+
+// /walletLogin/S0 -> the reward address that the user wants to prove
+async function walletLoginAddress() {
+  const api = cachedWalletApi || (cachedWalletApi = await enableWallet(await selectWallet()));
+  const rewardAddrs = await api.getRewardAddresses();
+  if (!rewardAddrs.length) throw new Error("The wallet has no reward address");
+  return [{ name: "body", type: "text", value: rewardAddrs[0] }];
+}
+
+// /signLogin/S0 -> signs the text of the challenge (CIP-30 signData, CIP-8): "<COSE_Sign1 hex>:<COSE_Key hex>"
+async function signLogin(_vars, item) {
+  const api = getWalletApi();
+  if (!api) throw new Error("Wallet API not initialized");
+  const { address, text } = (item && item.msg) || {};
+  if (!address || !text) throw new Error("No address and text to sign in the message");
+  const payloadHex = Array.from(new TextEncoder().encode(text), b => b.toString(16).padStart(2, "0")).join("");
+  const { signature, key } = await api.signData(address, payloadHex);
+  return [{ name: "body", type: "text", value: signature + ":" + key }];
 }
 
 // /saludo/S0 -> ejemplo simple

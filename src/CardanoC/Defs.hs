@@ -370,7 +370,7 @@ toHexFromStakeCredential (StakeCredentialByScript sh) =
   B16.encode $ BS.cons 0xe0 (serialiseToRawBytes sh)
 
 
-ask= Transient.Base.getState <|> error ("cardano cloud: no state") :: TransIO AppEnv
+ask= Transient.Base.tryState <|> error ("cardano cloud: no state") :: TransIO AppEnv
 
 
 instance Default StakeCredential where 

@@ -263,7 +263,7 @@ signSend utxos balanced = local $ do
   ttr ("sign browser",length addrs)
 
   witnesss <-  unCloud $ collectc (length addrs) timeout $ do
-    POSTData (witnessCbor :: T.Text) <- publishn (map (T.unpack . serialiseAddress) addrs) $  minput "signIt" $ UnsignedTx { cborHex = cborHex }
+    POSTData (witnessCbor :: T.Text) <- publishn True (map (T.unpack . serialiseAddress) addrs) $  minput "signIt" $ UnsignedTx { cborHex = cborHex }
     ttr ("after sign",witnessCbor)
 
     moutput ("Thanks for signing" :: String)
@@ -319,7 +319,7 @@ retryTransaction= forward (undefined :: TxValidationErrorInCardanoMode)
 -- | Submits a signed transaction to the local Cardano node
 submitSignedTx ::  Tx ConwayEra -> TransIO  TxId
 submitSignedTx signedTx = do
-  conn <- envConn <$> getState <|> error "error"  -- Assume this is LocalNodeConnectInfo CardanoMode
+  conn <- envConn <$> tryState <|> error "error"  -- Assume this is LocalNodeConnectInfo CardanoMode
 
   -- Submit using the correct TxInMode wrapper for Conway
   ttr "submit"
@@ -408,8 +408,8 @@ payOne ::   AddressInEra ConwayEra -> Lovelace -> Cloud  TxId
 payOne  targetAddr amount =  local $ do
   ttr "PAYONE"
   watchRawAddress targetAddr
-  env <- getState <|> error "pay: no App state"
-  userEnv <- getState <|> error "pay: no user env"
+  env <- tryState <|> error "pay: no App state"
+  userEnv <- tryState <|> error "pay: no user env"
   let ownAddresses  = listPayAddresses $ userAddress userEnv
       stakeAddresses = listStakeAddresses $ userAddress userEnv
       changeAddr = fromMaybe (head ownAddresses) (changeAddress $ userAddress userEnv)
@@ -575,7 +575,7 @@ toCardanoUtxo cacheList =
 -- 1. lock: Locks funds in a script with inline datum
 -- lock :: AddressInEra ConwayEra -> Lovelace -> ScriptData -> Cloud  TxId
 -- lock   scriptAddr amount datum = local $ do
---   env <- getState <|> error "error"
+--   env <- tryState <|> error "error"
 --   utxos <- liftIO $ getUTxOsAtIO env (envOwnAddress env)
 --   body  <- liftIO $ buildAndBalanceTxIO  env (error "lock: fix this") utxos $
 --           let 
