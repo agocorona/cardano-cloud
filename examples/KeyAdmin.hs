@@ -48,4 +48,4 @@ publicEndpoints auth = foldr1 (<|>) $ map (publish True "Examples") [reports, wh
   -- an unauthorized caller gets an answer, a stopped branch would leave the browser waiting
   answer need k = do
     mp <- onAll $ (Just <$> (authenticate auth <* maybe (return ()) requireScope need)) <|> return Nothing
-    moutput $ maybe "unauthorized" k mp
+    maybe (local (setStatus 401) >> moutput ("unauthorized" :: String)) (moutput . k) mp
