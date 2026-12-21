@@ -59,6 +59,8 @@ executable keyadmin
   hs-source-dirs:      examples
   main-is:             KeyAdmin.hs
   default-language:    Haskell2010
+  -- the non-threaded runtime dies with 'file descriptor out of range for select' under the console
+  ghc-options:         -threaded -rtsopts
   build-depends:       base
                      , cardano-cloud
                      , transient
